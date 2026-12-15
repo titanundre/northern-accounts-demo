@@ -130,6 +130,16 @@ export async function seed() {
   const shared = orders.filter((o) => o.source === "app").slice(-6);
   if (shared.length > 4) { shared[4].dr = shared[3].dr; shared[4].date = shared[3].date; shared[4].customerId = shared[3].customerId; shared[4].customerName = shared[3].customerName; } // two SOs on one delivery
 
+  // a short check waiting for an admin, and an SO with a part payment and the balance to follow
+  const open = orders.filter((o) => o.source === "app" && o.status === "unpaid" && !o.payment);
+  if (open.length > 3) {
+    const sh = open[0], pp = open[1];
+    const recv = addDays(sh.date, 5) > today ? today : addDays(sh.date, 5);
+    sh.payment = { method: "check", bank: "BDO", checkNo: String(++check), reference: "", checkDate: addDays(recv, 10), receivedDate: recv, amount: Math.round(sh.total * 0.99), note: "less 1% EWT", enteredBy: MANAGER.username, enteredByName: MANAGER.name, enteredAt: recv + "T10:00:00.000Z" };
+    const recv2 = addDays(pp.date, 4) > today ? today : addDays(pp.date, 4);
+    pp.partials = [{ method: "check", bank: "PNB", checkNo: String(++check), reference: "", checkDate: recv2, receivedDate: recv2, amount: Math.round(pp.total * 0.6 / 1000) * 1000, note: "", enteredBy: MANAGER.username, enteredByName: MANAGER.name, enteredAt: recv2 + "T10:00:00.000Z", recordedBy: ADMIN.username, recordedByName: ADMIN.name, recordedAt: recv2 + "T15:00:00.000Z" }];
+  }
+
   for (const o of orders) putRaw("o/" + o.id, o);
   putRaw(`l/${now.slice(0, 7)}/${now}-demo`, { at: now, by: "system", byName: "Demo", action: "demo", ref: "", summary: `Demo data created: ${customers.length} made-up customers, ${orders.length} sales orders` });
 }
