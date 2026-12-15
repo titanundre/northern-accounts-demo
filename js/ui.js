@@ -3,6 +3,7 @@ import {
   html, raw, esc, $, $$, api, ApiError, state, isAdmin, toast, upsertOrders, removeOrder, upsertCustomer, upsertItem,
   php, fmtNum, fmtDate, fmtDay, fmtDateTime, today, daysBetween, custName, itemName, isCementLine, bagsOf, brandColor,
   lastPrice, itemUsage, customerUsage, findDuplicatesFor, sameDrOrders, numTokens, dupFlagFor, approvedDupFor, hasProof, payDetailsOk, needsProof, proofText, icon, live, duplicateGroups,
+  SHORT_REASONS, partialSum, balanceOf, shortOf,
 } from "./core.js";
 
 // Number boxes show thousands commas while you type (169,600.00); values are read back without them.
@@ -379,12 +380,13 @@ export function openOrderEditor(existing, preset = {}) {
 const BANKS = ["BDO", "MBTC", "PNB", "EW", "LB", "CB", "BPI", "RCBC", "PBCOM", "SECB", "UCPB", "AUB", "GCASH"];
 // Payment details: anyone enters them. Marking paid is a separate admin step (markPaid).
 export function openPayDialog(orders) {
-  const total = orders.reduce((s, o) => s + o.total, 0);
+  const total = orders.reduce((s, o) => s + balanceOf(o), 0);
+  const paidBefore = orders.reduce((s, o) => s + partialSum(o), 0);
   const prev = orders.length === 1 && orders[0].payment ? orders[0].payment : {};
   const editing = !!(prev.checkNo || prev.reference);
   let method = prev.method || "check";
   const body = `
-    <div class="info-box"><b>${orders.length} sales order${orders.length > 1 ? "s" : ""} · ${esc(php(total))}</b>
+    <div class="info-box"><b>${orders.length} sales order${orders.length > 1 ? "s" : ""} · ${esc(php(total))}${paidBefore ? ` balance (${esc(php(paidBefore))} already received)` : ""}</b>
       <div class="small" style="margin-top:4px;display:grid;gap:2px">${orders.slice(0, 8).map((o) => `<div>${esc(fmtDate(o.date))} · ${esc(custName(o))}${o.so ? " · SO " + esc(o.so) : ""}${o.dr ? " · DR " + esc(o.dr) : ""} · ${esc(php(o.total))}</div>`).join("")}${orders.length > 8 ? `<div>…and ${orders.length - 8} more</div>` : ""}</div>
     </div>
     ${prev.details ? `<div class="small muted">From the sheet: <b>${esc(prev.details)}</b></div>` : ""}
@@ -451,6 +453,15 @@ export async function markPaid(orders) {
     toast(`${missing.length === 1 ? `${custName(missing[0])}${missing[0].so ? " SO " + missing[0].so : ""} has` : `${missing.length} of these have`} no payment details yet. Add them first.`, "err");
     return false;
   }
+  // short payments: block, unless an admin gives a reason or keeps the balance open
+  const seen = new Set(), shorts = [];
+  for (const o of orders) {
+    const sh = shortOf(o); if (!sh) continue;
+    const key = o.payment.batch && o.payment.batch.ids ? o.payment.batch.ids.join(",") : o.id;
+    if (seen.has(key)) continue; seen.add(key);
+    shorts.push({ o, ...sh });
+  }
+  if (shorts.length) return shortPayDialog(orders, shorts);
   const total = orders.reduce((s, o) => s + o.total, 0);
   const ok = await confirmDialog({
     title: `Mark ${orders.length > 1 ? orders.length + " sales orders" : "as"} paid?`,
@@ -464,6 +475,51 @@ export async function markPaid(orders) {
     toast(`${r.orders.length} SO${r.orders.length > 1 ? "s" : ""} marked paid`, "paid");
     return true;
   } catch (e) { toast(e.message, "err"); return false; }
+}
+
+// The payment doesn't cover the SO: show the gap, then keep the balance open or mark paid with a reason.
+function shortPayDialog(orders, shorts) {
+  return new Promise((resolve) => {
+    let result = false;
+    const rows = shorts.map((g) => `<div class="short-row">
+      <div><b>${g.count > 1 ? `${g.count} SOs on one payment` : esc(custName(g.o)) + (g.o.so ? " · SO " + esc(g.o.so) : "") + (g.o.dr ? " · DR " + esc(g.o.dr) : "")}</b><div class="small">${esc(proofText(g.o))}</div></div>
+      <div class="short-nums"><span>Received <b>${esc(php(g.received))}</b></span><span>SO total <b>${esc(php(g.total))}</b></span><span class="short-gap">Short <b>${esc(php(g.short))}</b></span></div></div>`).join("");
+    const { dlg, close } = openModal({
+      title: "Payment is short", dismissable: false,
+      body: `<div style="display:grid;gap:8px">${rows}</div>
+        <div class="muted small">Check the amount against the actual check or receipt first. If it's right, keep the SO unpaid with the balance to follow, or mark it paid anyway with a reason.</div>
+        <div class="form-grid">
+          <label class="field span2">Reason to mark paid anyway<select class="input" name="reason"><option value="">Pick a reason…</option>${Object.entries(SHORT_REASONS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select></label>
+          <label class="field span2">Note <span class="hint">(required for Other)</span><input class="input" name="note" placeholder="e.g. 1% EWT, 2307 to follow"></label>
+        </div>
+        <div class="error-text" data-err></div>`,
+      footer: `<button class="btn" data-close>Cancel</button><span class="spacer"></span><button class="btn" data-partial>${icon("clock")} Keep unpaid · balance to follow</button><button class="btn paid" data-anyway>${icon("check")} Mark paid anyway</button>`,
+      onClose: () => resolve(result),
+    });
+    const err = $("[data-err]", dlg);
+    $("[data-partial]", dlg).addEventListener("click", async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        const r = await api("POST", "orders/partial", { ids: shorts.map((g) => g.o.id) });
+        upsertOrders(r.orders);
+        const paidNow = r.orders.filter((x) => x.status === "paid").length;
+        toast(`Part payment recorded${paidNow ? ` · ${paidNow} SO${paidNow > 1 ? "s" : ""} fully covered and marked paid` : ""} · balance stays unpaid`);
+        result = true; close(true);
+      } catch (x) { e.currentTarget.disabled = false; err.textContent = x.message; }
+    });
+    $("[data-anyway]", dlg).addEventListener("click", async (e) => {
+      const reason = $("[name=reason]", dlg).value, note = $("[name=note]", dlg).value.trim();
+      if (!reason) { err.textContent = "Pick a reason to mark it paid while short."; return; }
+      if (reason === "other" && !note) { err.textContent = "Add a note saying why."; return; }
+      e.currentTarget.disabled = true;
+      try {
+        const r = await api("POST", "orders/pay", { ids: orders.map((o) => o.id), short: { reason, note } });
+        upsertOrders(r.orders);
+        toast(`${r.orders.length} SO${r.orders.length > 1 ? "s" : ""} marked paid · short ${php(shorts.reduce((s, g) => s + g.short, 0))} (${SHORT_REASONS[reason]})`, "paid");
+        result = true; close(true);
+      } catch (x) { e.currentTarget.disabled = false; err.textContent = x.message; }
+    });
+  });
 }
 
 // ------------------------------------------------------------------ order drawer
@@ -489,7 +545,9 @@ export function openOrder(id) {
       </div>` : o.proofApproved ? `<div class="ok-box">${icon("check")} <div><b>Approved without proof</b> by ${esc(o.proofApproved.name)} · ${esc(fmtDateTime(o.proofApproved.at))}${o.proofApproved.note ? `<div class="small">Note: ${esc(o.proofApproved.note)}</div>` : ""}</div>${isAdmin() ? `<button class="btn sm ghost" data-unapprove="proof">Undo</button>` : ""}</div>`
         : `<div class="row"><div><b>No check number or receipt recorded.</b> ${isAdmin() ? `Add the proof, or approve it as is.<div style="margin-top:8px"><button class="btn sm" data-approve="proof">${icon("check")} Approve without proof</button></div>` : "An admin needs to add the proof or approve it."}</div></div>`}
       ${p.batch ? `<div class="small">One payment for ${p.batch.count} sales orders${p.batch.checkAmount ? ` · check total ${esc(php(p.batch.checkAmount))}` : ""}</div>` : ""}
-      ${p.amount != null && Math.abs(p.amount - o.total) >= 0.01 && !p.batch ? `<div class="small">Difference vs SO total: ${esc(php(p.amount - o.total))}</div>` : ""}
+      ${p.short ? `<div class="short-note">${icon("flag")} <div><b>Paid short ${esc(php(p.short.amount))}</b>${p.short.count > 1 ? ` across ${p.short.count} SOs` : ""} · ${esc(p.short.reasonText)}${p.short.note ? ` · ${esc(p.short.note)}` : ""}<div class="small">Approved by ${esc(p.short.name)} · ${esc(fmtDateTime(p.short.at))}</div></div></div>`
+        : p.amount != null && Math.abs(p.amount + partialSum(o) - o.total) >= 0.01 && !p.batch && !p.split ? `<div class="small">Difference vs SO total: ${esc(php(p.amount + partialSum(o) - o.total))}</div>` : ""}
+      ${p.split ? `<div class="small">Part of a ${esc(php(p.split.checkAmount || 0))} payment spread over ${p.split.count} SOs</div>` : ""}
       ${p.note ? `<div class="small">Note: ${esc(p.note)}</div>` : ""}
       <div class="small" style="opacity:.85">${p.enteredByName ? `Details by ${esc(p.enteredByName)}${p.enteredAt ? " · " + esc(fmtDateTime(p.enteredAt)) : ""}<br>` : ""}Marked paid by ${esc(p.paidByName || p.markedByName || p.markedBy || "—")}${p.paidAt || p.markedAt ? " · " + esc(fmtDateTime(p.paidAt || p.markedAt)) : ""}</div>
     </div>` : o.status === "unpaid" && payDetailsOk(o) ? `
@@ -502,9 +560,10 @@ export function openOrder(id) {
         ${p.amount != null ? `<div><span>Amount</span><b>${esc(php(p.amount))}</b></div>` : ""}
       </div>
       ${p.batch ? `<div class="small">One payment for ${p.batch.count} sales orders${p.batch.checkAmount ? ` · check total ${esc(php(p.batch.checkAmount))}` : ""}</div>` : ""}
+      ${shortOf(o) ? `<div class="short-note">${icon("flag")} <div><b>Short ${esc(php(shortOf(o).short))}</b>: ${esc(php(shortOf(o).received))} received for ${esc(php(shortOf(o).total))}${shortOf(o).count > 1 ? ` (${shortOf(o).count} SOs)` : ""}.<div class="small">${isAdmin() ? "Marking it paid asks for a reason, or keeps the balance open." : "An admin decides: balance to follow, or paid with a reason."}</div></div></div>` : ""}
       ${p.note ? `<div class="small">Note: ${esc(p.note)}</div>` : ""}
       ${p.enteredByName ? `<div class="small" style="opacity:.85">Entered by ${esc(p.enteredByName)}${p.enteredAt ? " · " + esc(fmtDateTime(p.enteredAt)) : ""}</div>` : ""}
-    </div>` : o.status === "unpaid" ? `<div class="unpaid-card">Not yet paid · ${age} day${age === 1 ? "" : "s"} since delivery · no payment details yet${p.details ? ` · sheet note: ${esc(p.details)}` : ""}</div>` : `<div class="unpaid-card" style="background:var(--cancel-bg);color:var(--cancel)">Cancelled${o.cancelReason ? " · " + esc(o.cancelReason) : ""}</div>`;
+    </div>` : o.status === "unpaid" && partialSum(o) ? `<div class="unpaid-card">Part paid · <b>${esc(php(partialSum(o)))}</b> received · <b>balance ${esc(php(balanceOf(o)))}</b> · ${age} day${age === 1 ? "" : "s"} since delivery</div>` : o.status === "unpaid" ? `<div class="unpaid-card">Not yet paid · ${age} day${age === 1 ? "" : "s"} since delivery · no payment details yet${p.details ? ` · sheet note: ${esc(p.details)}` : ""}</div>` : `<div class="unpaid-card" style="background:var(--cancel-bg);color:var(--cancel)">Cancelled${o.cancelReason ? " · " + esc(o.cancelReason) : ""}</div>`;
 
   const dupBlock = flag ? `<div class="warn-box"><b>${icon("flag")} Possible double entry</b>${flag.groups.map((g) => g.orders.filter((x) => x.id !== o.id).map((x) => `<div>${g.kind === "so" ? `Same SO <b>${esc(g.so)}</b> as` : "Same customer and amount (same day or same DR) as"} <a href="#" data-open="${esc(x.id)}">${esc(custName(x))} · ${esc(fmtDate(x.date))} · ${esc(php(x.total))}${x.status === "paid" ? " (paid)" : ""}</a></div>`).join("")).join("")}
     ${o.duplicateSavedBy ? `<div class="small">Saved anyway by ${esc(o.duplicateSavedBy.name)} on ${esc(fmtDateTime(o.duplicateSavedBy.at))}.</div>` : ""}
@@ -521,6 +580,7 @@ export function openOrder(id) {
     ${dupBlock}${dupOkBlock}
     ${together.length ? `<div class="note-box small"><b>Delivered together</b> on DR ${esc(o.dr)} with: ${together.map((x) => `<a href="#" data-open="${esc(x.id)}">${esc(custName(x))}${x.so ? " SO " + esc(x.so) : ""} · ${esc(fmtDate(x.date))} · ${esc(php(x.total))}</a>`).join(" · ")}</div>` : ""}
     ${payBlock}
+    ${(o.partials || []).length ? `<div class="partials"><h4>Part payments received</h4>${o.partials.map((x) => `<div class="partial-row"><span>${esc(x.receivedDate ? fmtDate(x.receivedDate) : "")} · ${esc(x.method === "check" ? `${x.bank ? x.bank + " " : ""}#${x.checkNo}` : x.reference || x.details || "")}${x.split ? ` · part of a ${esc(php(x.split.checkAmount || 0))} payment for ${x.split.count} SOs` : ""}</span><b>${esc(php(x.amount))}</b></div>`).join("")}<div class="partial-row total"><span>Balance${o.status === "paid" ? " (closed)" : ""}</span><b>${esc(php(balanceOf(o)))}</b></div></div>` : ""}
     <div class="table-wrap"><table class="t">
       <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th></tr></thead>
       <tbody>${o.lines.map((l) => `<tr><td>${isCementLine(l) ? `<i class="dot" style="background:${brandColor(itemName(l))}"></i>` : ""}${esc(itemName(l))}${l.cat === "adj" ? "" : ""}</td><td class="num">${l.cat === "adj" ? "" : esc(fmtNum(l.qty) + (l.unit ? " " + l.unit : ""))}</td><td class="num">${l.cat === "adj" ? "" : esc(php(l.price))}</td><td class="num">${esc(php(l.amount))}</td></tr>`).join("")}</tbody>

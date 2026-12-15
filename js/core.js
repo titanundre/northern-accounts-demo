@@ -114,6 +114,7 @@ export async function loadData() {
   state.settings = d.settings;
   state.users = d.users || [];
   state.sheetSync = d.sheetSync || null;
+  state.dataWindow = d.dataWindow || 0; // managers get unpaid SOs plus this many recent days
   state.orders = d.orders;
   state.customers = new Map(d.customers.map((c) => [c.id, c]));
   state.items = new Map(d.items.map((i) => [i.id, i]));
@@ -176,7 +177,7 @@ export function summarize(list) {
     if (!live(o)) { s.cancelled++; continue; }
     s.count++;
     s.sales += o.total;
-    if (o.status === "paid") { s.paid += o.total; s.paidCount++; } else { s.unpaid += o.total; s.unpaidCount++; }
+    if (o.status === "paid") { s.paid += o.total; s.paidCount++; } else { s.unpaid += balanceOf(o); s.unpaidCount++; }
     const b = bagsOf(o);
     for (const k in b) { s.bags[k] = (s.bags[k] || 0) + b[k]; s.bagTotal += b[k]; }
   }
@@ -203,6 +204,30 @@ export function payDetailsOk(o) {
 }
 // unpaid, details are in: waiting for an admin to mark it paid
 export const readyToPay = (o) => o.status === "unpaid" && payDetailsOk(o);
+// ---- short payments (same rule as the server)
+export const SHORT_REASONS = { ewt: "Withholding tax deducted", discount: "Discount given", returns: "Returned items deducted", other: "Other" };
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+export const partialSum = (o) => r2((o.partials || []).reduce((s, p) => s + (Number(p.amount) || 0), 0));
+// what is still owed on an SO (total less part payments already recorded)
+export const balanceOf = (o) => r2(o.total - partialSum(o));
+// amount still owed on an unpaid SO; 0 once paid or cancelled
+export const dueOf = (o) => (o.status === "unpaid" ? balanceOf(o) : 0);
+// How short the payment details are: { short, received, total, count } or null when covered / unknown.
+export function shortOf(o) {
+  const p = o.payment || {};
+  const ids = p.batch && Array.isArray(p.batch.ids) && p.batch.ids.length > 1 ? p.batch.ids : null;
+  if (ids) {
+    if (p.batch.checkAmount == null) return null;
+    const key = ids.join(",");
+    const members = ids.map((id) => state.orders.find((x) => x.id === id)).filter((x) => x && x.status !== "cancelled" && x.payment && x.payment.batch && (x.payment.batch.ids || []).join(",") === key);
+    const total = r2(members.reduce((s, x) => s + x.total, 0));
+    const received = r2(p.batch.checkAmount + members.reduce((s, x) => s + partialSum(x), 0));
+    return total - received > 1 ? { short: r2(total - received), received, total, count: members.length } : null;
+  }
+  if (p.amount == null) return null;
+  const received = r2(p.amount + partialSum(o));
+  return o.total - received > 1 ? { short: r2(o.total - received), received, total: o.total, count: 1 } : null;
+}
 // paid with no proof and not yet approved by an admin
 export const needsProof = (o) => o.status === "paid" && !hasProof(o) && !o.proofApproved;
 export function proofText(o) {
@@ -334,7 +359,8 @@ export function openFlags() {
     const dups = duplicateGroups().filter((g) => g.open);
     const noProof = state.orders.filter(needsProof);
     const ready = state.orders.filter(readyToPay);
-    return { dups, noProof, ready, count: dups.length + noProof.length };
+    const short = ready.filter((o) => shortOf(o));
+    return { dups, noProof, ready, short, count: dups.length + noProof.length };
   });
 }
 

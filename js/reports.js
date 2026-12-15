@@ -1,7 +1,7 @@
 // Printable reports: monthly, weekly, custom range, customer statement, unpaid list, single SO.
 import {
   esc, $, $$, state, php, php0, fmtNum, fmtDate, fmtDateShort, today, thisMonth, addMonths, monthLabel, monthStart, monthEnd, weekStart, addDays,
-  daysBetween, rangeLabel, custName, itemName, isCementLine, bagsOf, brandsUsed, summarize, ordersIn, live, hasProof, proofText, icon, brandName,
+  daysBetween, rangeLabel, custName, itemName, isCementLine, bagsOf, brandsUsed, summarize, ordersIn, live, hasProof, proofText, icon, brandName, dueOf, partialSum,
 } from "./core.js";
 import { attachCombo, customerSource } from "./ui.js";
 
@@ -112,7 +112,7 @@ function customerTotalsTable(list) {
     const r = map.get(o.customerId) || { name: custName(o), count: 0, bags: {}, sales: 0, paid: 0, unpaid: 0 };
     r.count++; r.sales += o.total;
     for (const [b, v] of Object.entries(bagsOf(o))) r.bags[b] = (r.bags[b] || 0) + v;
-    if (o.status === "paid") r.paid += o.total; else r.unpaid += o.total;
+    if (o.status === "paid") r.paid += o.total; else r.unpaid += dueOf(o);
     map.set(o.customerId, r);
   }
   const rows = [...map.values()].sort((a, b) => b.sales - a.sales);
@@ -127,7 +127,7 @@ function rankingTable(list) {
     if (!live(o)) continue;
     const r = map.get(o.customerId) || { name: custName(o), count: 0, bags: 0, sales: 0, paid: 0, unpaid: 0 };
     r.count++; r.sales += o.total; r.bags += Object.values(bagsOf(o)).reduce((a, b) => a + b, 0);
-    if (o.status === "paid") r.paid += o.total; else r.unpaid += o.total;
+    if (o.status === "paid") r.paid += o.total; else r.unpaid += dueOf(o);
     map.set(o.customerId, r);
   }
   const rows = [...map.values()].sort((a, b) => b.sales - a.sales);
@@ -145,6 +145,7 @@ function brandRow(s) {
 const signatures = () => `<div class="sign"><div>Prepared by</div><div>Checked by</div><div>Approved by</div></div>`;
 
 export function buildReport(params) {
+  const admin = state.me && state.me.role === "admin";
   const type = params.type || "monthly";
   const sortAsc = (a, b) => (a.date === b.date ? ((a.createdAt || "") > (b.createdAt || "") ? 1 : -1) : a.date > b.date ? 1 : -1);
   if (type === "monthly" || type === "weekly" || type === "range") {
@@ -166,31 +167,34 @@ export function buildReport(params) {
     const list = ordersIn(from, to, (o) => o.customerId === c.id).sort(sortAsc);
     const s = summarize(list);
     const allUnpaid = state.orders.filter((o) => o.customerId === c.id && o.status === "unpaid").sort(sortAsc);
-    const bal = allUnpaid.reduce((a, o) => a + o.total, 0);
-    return header(`Statement of account — ${c.name}`, `${rangeLabel(from, to)}${c.area ? " · " + c.area : ""}`) +
-      boxes(s, `<div><span>Balance (all unpaid)</span><b>${esc(php(bal))}</b></div>`) + sheetTable(list, { showCustomer: false }) +
-      `<h3>Unpaid sales orders (as of ${esc(fmtDate(today()))})</h3>` + (allUnpaid.length ? `<table><thead><tr><th>Date</th><th>SO / DR</th><th>Days</th><th>Amount</th></tr></thead><tbody>${allUnpaid.map((o) => `<tr><td>${esc(fmtDate(o.date))}</td><td>${esc(soDr(o))}</td><td class="num">${Math.max(0, daysBetween(o.date, today()))}</td><td class="num">${esc(php(o.total).slice(1))}</td></tr>`).join("")}</tbody><tfoot><tr><td colspan="3">Balance</td><td class="num">${esc(php(bal).slice(1))}</td></tr></tfoot></table>` : `<p>No unpaid sales orders. Thank you!</p>`) +
+    const bal = allUnpaid.reduce((a, o) => a + dueOf(o), 0);
+    return header(`Statement of account — ${c.name}`, admin ? `${rangeLabel(from, to)}${c.area ? " · " + c.area : ""}` : `As of ${fmtDate(today())}${c.area ? " · " + c.area : ""}`) +
+      (admin ? boxes(s, `<div><span>Balance (all unpaid)</span><b>${esc(php(bal))}</b></div>`) + sheetTable(list, { showCustomer: false }) : `<div class="boxes"><div><span>Unpaid SOs</span><b>${allUnpaid.length}</b></div><div><span>Balance</span><b>${esc(php(bal))}</b></div></div>`) +
+      `<h3>Unpaid sales orders (as of ${esc(fmtDate(today()))})</h3>` + (allUnpaid.length ? `<table><thead><tr><th>Date</th><th>SO / DR</th><th>Days</th><th>Amount</th></tr></thead><tbody>${allUnpaid.map((o) => `<tr><td>${esc(fmtDate(o.date))}</td><td>${esc(soDr(o))}</td><td class="num">${Math.max(0, daysBetween(o.date, today()))}</td><td class="num">${esc(php(dueOf(o)).slice(1))}${partialSum(o) ? ` <span class="muted">(of ${esc(php(o.total).slice(1))})</span>` : ""}</td></tr>`).join("")}</tbody><tfoot><tr><td colspan="3">Balance</td><td class="num">${esc(php(bal).slice(1))}</td></tr></tfoot></table>` : `<p>No unpaid sales orders. Thank you!</p>`) +
       `<div class="sign"><div>Prepared by</div><div>Checked by</div><div>Received by (customer)</div></div>`;
   }
   if (type === "unpaid") {
     const list = state.orders.filter((o) => o.status === "unpaid" && (!params.cust || o.customerId === params.cust)).sort(sortAsc);
     const groups = new Map();
     for (const o of list) { if (!groups.has(o.customerId)) groups.set(o.customerId, []); groups.get(o.customerId).push(o); }
-    const total = list.reduce((a, o) => a + o.total, 0);
-    const rows = [...groups.entries()].sort((a, b) => b[1].reduce((s, o) => s + o.total, 0) - a[1].reduce((s, o) => s + o.total, 0)).map(([cid, os]) => {
-      const sub = os.reduce((a, o) => a + o.total, 0);
+    const total = list.reduce((a, o) => a + dueOf(o), 0);
+    const rows = [...groups.entries()].sort((a, b) => b[1].reduce((s, o) => s + dueOf(o), 0) - a[1].reduce((s, o) => s + dueOf(o), 0)).map(([cid, os]) => {
+      const sub = os.reduce((a, o) => a + dueOf(o), 0);
       return `<tr class="sep"><td colspan="4"><b>${esc(custName(os[0]))}</b> · ${os.length} SO${os.length === 1 ? "" : "s"}</td><td class="num"><b>${esc(php(sub).slice(1))}</b></td></tr>` +
-        os.map((o) => `<tr><td>${esc(fmtDate(o.date))}</td><td>${esc(soDr(o))}</td><td>${esc(o.lines.map((l) => `${itemName(l)} ${l.cat === "adj" ? "" : fmtNum(l.qty)}`).join(", ").slice(0, 90))}</td><td class="num">${Math.max(0, daysBetween(o.date, today()))} days</td><td class="num">${esc(php(o.total).slice(1))}</td></tr>`).join("");
+        os.map((o) => `<tr><td>${esc(fmtDate(o.date))}</td><td>${esc(soDr(o))}</td><td>${esc(o.lines.map((l) => `${itemName(l)} ${l.cat === "adj" ? "" : fmtNum(l.qty)}`).join(", ").slice(0, 90))}</td><td class="num">${Math.max(0, daysBetween(o.date, today()))} days</td><td class="num">${esc(php(dueOf(o)).slice(1))}${partialSum(o) ? ` <span class="muted">(of ${esc(php(o.total).slice(1))})</span>` : ""}</td></tr>`).join("");
     }).join("");
     return header("Unpaid sales orders", `As of ${fmtDate(today())}`) +
-      `<div class="boxes"><div><span>Unpaid SOs</span><b>${list.length}</b></div><div><span>Customers</span><b>${groups.size}</b></div><div><span>Total unpaid</span><b>${esc(php(total))}</b></div><div><span>Over 30 days</span><b>${esc(php(list.filter((o) => Math.max(0, daysBetween(o.date, today())) > 30).reduce((a, o) => a + o.total, 0)))}</b></div></div>` +
-      `<table><thead><tr><th>Date</th><th>SO / DR</th><th>Items</th><th>Age</th><th>Amount</th></tr></thead><tbody>${rows || `<tr><td colspan="5">Nothing unpaid.</td></tr>`}</tbody><tfoot><tr><td colspan="4">Total unpaid</td><td class="num">${esc(php(total).slice(1))}</td></tr></tfoot></table>` + signatures();
+      (!admin && !params.cust ? "" : `<div class="boxes"><div><span>Unpaid SOs</span><b>${list.length}</b></div><div><span>Customers</span><b>${groups.size}</b></div><div><span>Total unpaid</span><b>${esc(php(total))}</b></div><div><span>Over 30 days</span><b>${esc(php(list.filter((o) => Math.max(0, daysBetween(o.date, today())) > 30).reduce((a, o) => a + dueOf(o), 0)))}</b></div></div>`) +
+      `<table><thead><tr><th>Date</th><th>SO / DR</th><th>Items</th><th>Age</th><th>Amount</th></tr></thead><tbody>${rows || `<tr><td colspan="5">Nothing unpaid.</td></tr>`}</tbody>${!admin && !params.cust ? "" : `<tfoot><tr><td colspan="4">Total unpaid</td><td class="num">${esc(php(total).slice(1))}</td></tr></tfoot>`}</table>` + signatures();
   }
   return "";
 }
 
+// Managers print customer statements and the unpaid list only: no company totals.
+const MANAGER_REPORTS = ["statement", "unpaid"];
 export function renderReports(root, params) {
-  const type = params.type || "monthly";
+  const admin = state.me && state.me.role === "admin";
+  const type = !admin && !MANAGER_REPORTS.includes(params.type) ? "unpaid" : params.type || "monthly";
   const link = (over) => "#/reports" + qs({ ...params, ...over });
   const m = params.m || thisMonth();
   const w = weekStart(params.w || today());
@@ -198,12 +202,12 @@ export function renderReports(root, params) {
     monthly: `<div class="period"><a class="btn ghost icon sm" href="${link({ m: addMonths(m, -1) })}">${icon("left")}</a><span class="label">${esc(monthLabel(m))}</span><a class="btn ghost icon sm" href="${link({ m: addMonths(m, 1) })}">${icon("right")}</a></div>`,
     weekly: `<div class="period"><a class="btn ghost icon sm" href="${link({ w: addDays(w, -7) })}">${icon("left")}</a><span class="label">${esc(rangeLabel(w, addDays(w, 6)))}</span><a class="btn ghost icon sm" href="${link({ w: addDays(w, 7) })}">${icon("right")}</a></div>`,
     range: `<div class="period"><input type="date" data-from value="${esc(params.from || monthStart(thisMonth()))}"><span class="muted">to</span><input type="date" data-to value="${esc(params.to || today())}"></div>`,
-    statement: `<div style="position:relative"><input class="input" data-cust placeholder="Pick a customer…" value="${esc(params.cust ? (state.customers.get(params.cust) || {}).name || "" : "")}" style="width:240px"></div><div class="period"><input type="date" data-from value="${esc(params.from || today().slice(0, 4) + "-01-01")}"><span class="muted">to</span><input type="date" data-to value="${esc(params.to || today())}"></div>`,
+    statement: `<div style="position:relative"><input class="input" data-cust placeholder="Pick a customer…" value="${esc(params.cust ? (state.customers.get(params.cust) || {}).name || "" : "")}" style="width:240px"></div>${admin ? `<div class="period"><input type="date" data-from value="${esc(params.from || today().slice(0, 4) + "-01-01")}"><span class="muted">to</span><input type="date" data-to value="${esc(params.to || today())}"></div>` : ""}`,
     unpaid: `<div style="position:relative"><input class="input" data-cust placeholder="All customers" value="${esc(params.cust ? (state.customers.get(params.cust) || {}).name || "" : "")}" style="width:240px"></div>${params.cust ? `<a class="btn sm ghost" href="${link({ cust: "" })}">All customers</a>` : ""}`,
   };
   root.innerHTML = `
     <div class="toolbar">
-      <div class="seg">${[["monthly", "Monthly"], ["weekly", "Weekly"], ["range", "Custom dates"], ["statement", "Customer statement"], ["unpaid", "Unpaid list"]].map(([k, l]) => `<a class="btn sm ghost ${type === k ? "on" : ""}" style="${type === k ? "background:#fff;box-shadow:var(--shadow)" : ""}" href="#/reports${qs({ type: k, cust: params.cust })}">${l}</a>`).join("")}</div>
+      <div class="seg">${[["monthly", "Monthly"], ["weekly", "Weekly"], ["range", "Custom dates"], ["statement", "Customer statement"], ["unpaid", "Unpaid list"]].filter(([k]) => admin || MANAGER_REPORTS.includes(k)).map(([k, l]) => `<a class="btn sm ghost ${type === k ? "on" : ""}" style="${type === k ? "background:#fff;box-shadow:var(--shadow)" : ""}" href="#/reports${qs({ type: k, cust: params.cust })}">${l}</a>`).join("")}</div>
       ${controls[type] || ""}
       ${["monthly", "weekly", "range"].includes(type) ? `<div class="seg">${[["", "Every SO"], ["customers", "Per customer totals"]].map(([k, l]) => `<a class="btn sm ghost" style="${(params.view || "") === k ? "background:#fff;box-shadow:var(--shadow)" : ""}" href="${link({ view: k })}">${l}</a>`).join("")}</div>` : ""}
       <span class="spacer"></span>

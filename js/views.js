@@ -2,7 +2,7 @@
 import {
   html, raw, esc, $, $$, api, state, isAdmin, toast, php, php0, phpShort, fmtNum, fmtDate, fmtDateShort, fmtDateTime, today, thisMonth,
   addMonths, monthLabel, monthStart, monthEnd, weekStart, addDays, daysBetween, rangeLabel, deltaHtml, pct, MON, custName, itemName, bagsOf, totalBags,
-  brandColor, brandName, brands, brandsUsed, summarize, ordersIn, live, timeAgo, hasProof, payDetailsOk, needsProof, readyToPay, proofText, openFlags, dupFlagFor, approvedDupFor, itemUsage, customerUsage,
+  brandColor, brandName, brands, brandsUsed, summarize, ordersIn, live, timeAgo, hasProof, payDetailsOk, needsProof, readyToPay, proofText, openFlags, shortOf, partialSum, balanceOf, dueOf, SHORT_REASONS, dupFlagFor, approvedDupFor, itemUsage, customerUsage,
   isCementLine, icon, upsertCustomer, upsertItem, upsertOrders, loadData, initials, auth,
 } from "./core.js";
 import { barChart, legend } from "./charts.js";
@@ -24,10 +24,10 @@ export function orderTable(list, { selectable = false, showCustomer = true, empt
     const age = Math.max(0, daysBetween(o.date, today()));
     const cls = [o.status, "click", flag || noproof ? "flagged" : ""].join(" ");
     const pay = o.status === "paid"
-      ? `<span class="pill paid">${icon("check")} PAID</span>${noproof ? `<div class="pay-proof none">${icon("flag")} no check / receipt recorded</div>` : hasProof(o) ? `<div class="pay-proof">${esc(proofText(o))}</div>` : `<div class="pay-proof approved">${icon("check")} approved without proof</div>`}`
+      ? `<span class="pill paid">${icon("check")} PAID</span>${o.payment && o.payment.short ? `<div class="pay-proof short">${icon("flag")} short ${esc(php0(o.payment.short.amount))} · ${esc(o.payment.short.reasonText)}</div>` : ""}${noproof ? `<div class="pay-proof none">${icon("flag")} no check / receipt recorded</div>` : hasProof(o) ? `<div class="pay-proof">${esc(proofText(o))}</div>` : `<div class="pay-proof approved">${icon("check")} approved without proof</div>`}`
       : o.status === "cancelled" ? `<span class="pill cancelled">CANCELLED</span>`
-      : readyToPay(o) ? `<span class="pill ready">${icon("clock")} DETAILS IN</span><div class="pay-proof ready">${esc(proofText(o))}</div><div class="age">${age} day${age === 1 ? "" : "s"} · admin to mark paid</div>`
-      : `<span class="pill unpaid">UNPAID</span><div class="age">${age} day${age === 1 ? "" : "s"}</div>`;
+      : readyToPay(o) ? `<span class="pill ready">${icon("clock")} DETAILS IN</span><div class="pay-proof ready">${esc(proofText(o))}</div>${shortOf(o) ? `<div class="pay-proof short">${icon("flag")} short ${esc(php0(shortOf(o).short))}</div>` : ""}<div class="age">${age} day${age === 1 ? "" : "s"} · admin to mark paid</div>`
+      : `<span class="pill unpaid">UNPAID</span>${partialSum(o) ? `<div class="pay-proof">${esc(php0(partialSum(o)))} received · balance ${esc(php0(balanceOf(o)))}</div>` : ""}<div class="age">${age} day${age === 1 ? "" : "s"}</div>`;
     return `<tr class="${cls}" data-id="${esc(o.id)}">
       ${selectable ? `<td class="check">${o.status === "unpaid" ? `<input type="checkbox" data-sel="${esc(o.id)}" aria-label="Select">` : ""}</td>` : ""}
       <td style="white-space:nowrap">${esc(fmtDateShort(o.date))}<div class="muted small">${esc(o.date.slice(0, 4))}</div>${o.so || o.dr ? `<div class="dr-inline small">${o.so ? "SO " + esc(o.so) + " " : ""}${o.dr ? "DR " + esc(o.dr) : ""}</div>` : ""}</td>
@@ -73,7 +73,47 @@ function cementStrip(bags) {
 }
 
 // ================================================================== HOME
+// Managers see what needs doing, not how the business is doing: no sales totals, collections,
+// trends or rankings. Single SOs and each customer's unpaid balance stay visible for collecting.
+function renderManagerHome(root) {
+  const flags = openFlags();
+  const unpaid = state.orders.filter((o) => o.status === "unpaid");
+  const noDetails = unpaid.filter((o) => !payDetailsOk(o));
+  const over30 = unpaid.filter((o) => Math.max(0, daysBetween(o.date, today())) > 30);
+  const mine = state.orders.filter((o) => o.createdBy === state.me.username || o.updatedBy === state.me.username)
+    .sort((a, b) => ((b.updatedAt || b.createdAt || "") > (a.updatedAt || a.createdAt || "") ? 1 : -1)).slice(0, 8);
+  const greet = (() => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"; })();
+  const tile = (go, ic, cls, n, label, sub) => `<div class="card kpi clickable" data-go="${go}"><div class="label"><span class="ico ${cls}">${ic}</span>${label}</div><div class="value">${n}</div><div class="deltas"><span>${sub}</span></div></div>`;
+  root.innerHTML = `
+    <section class="hero">
+      <div class="hero-text">
+        <div class="eyebrow">Northern customers · ${esc(fmtDate(today()))}</div>
+        <h2>${esc(greet)}, ${esc((state.me.name || "").split(" ")[0])}</h2>
+        <p>${noDetails.length ? `${noDetails.length} unpaid SO${noDetails.length === 1 ? "" : "s"} still need payment details` : "Every unpaid SO has its payment details"}${flags.ready.length ? ` · ${flags.ready.length} waiting for an admin` : ""}</p>
+        ${state.sheetSync && state.sheetSync.lastAt ? `<div class="sync-chip">${icon("clock")} Mirroring the Google Sheet · last sync ${esc(timeAgo(state.sheetSync.lastAt))}</div>` : ""}
+      </div>
+    </section>
+    <div class="grid g4">
+      ${tile("#/orders?period=all&status=unpaid", icon("clock"), "unpaid", noDetails.length, "Need payment details", "unpaid, no check or receipt yet")}
+      ${tile("#/orders?period=all&status=ready", icon("check"), "paid", flags.ready.length, "Waiting for an admin", `details in${flags.short.length ? ` · <b style="color:var(--flag)">${flags.short.length} short</b>` : ""}`)}
+      ${tile("#/orders?period=all&status=unpaid", icon("flag"), "unpaid", over30.length, "Unpaid over 30 days", "follow up with the customer")}
+      ${tile("#/orders?period=all&status=flagged", icon("flag"), "", flags.dups.length + flags.noProof.length, "Flags to check", "possible double entries, missing proof")}
+    </div>
+    <div class="grid g2">
+      <div class="card"><div class="card-h"><h3>Your recent sales orders</h3><span class="spacer"></span><a class="btn sm ghost" href="#/orders">See all</a></div><div class="list" data-mine></div></div>
+      <div class="card"><div class="card-h"><h3>Oldest unpaid</h3><span class="muted small">by customer</span></div><div class="list" data-old></div></div>
+    </div>`;
+  $$("[data-go]", root).forEach((el) => el.addEventListener("click", () => go(el.dataset.go)));
+  const row = (o, right) => `<div class="list-row ${o.status}" data-id="${esc(o.id)}"><div class="grow"><b>${esc(custName(o))}</b><div class="small muted">${esc(fmtDate(o.date))}${o.so ? " · SO " + esc(o.so) : ""}${o.dr ? " · DR " + esc(o.dr) : ""}</div></div><div class="num">${right}</div></div>`;
+  $("[data-mine]", root).innerHTML = mine.map((o) => row(o, o.status === "paid" ? `<span class="pill paid">PAID</span>` : readyToPay(o) ? `<span class="pill ready">DETAILS IN</span>` : o.status === "cancelled" ? `<span class="pill cancelled">CANCELLED</span>` : `<span class="pill unpaid">UNPAID</span>`)).join("") || `<div class="empty">Nothing entered yet.</div>`;
+  const byCust = new Map();
+  for (const o of unpaid) { const c = byCust.get(o.customerId); if (!c || o.date < c.date) byCust.set(o.customerId, o); }
+  $("[data-old]", root).innerHTML = [...byCust.values()].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(0, 8).map((o) => row(o, `${Math.max(0, daysBetween(o.date, today()))} days`)).join("") || `<div class="empty">Nothing unpaid.</div>`;
+  $$("[data-id]", root).forEach((el) => el.addEventListener("click", () => openOrder(el.dataset.id)));
+}
+
 export function renderHome(root, params) {
+  if (!isAdmin()) return renderManagerHome(root);
   const m = /^\d{4}-\d{2}$/.test(params.m || "") ? params.m : thisMonth();
   const isCur = m === thisMonth();
   const dayCap = isCur ? Number(today().slice(8, 10)) : 31;
@@ -84,7 +124,7 @@ export function renderHome(root, params) {
   const prev = summarize(ordersIn(monthStart(pm), capEnd(pm)));
   const last = summarize(ordersIn(monthStart(ly), capEnd(ly)));
   const allUnpaid = state.orders.filter((o) => o.status === "unpaid");
-  const unpaidSum = allUnpaid.reduce((s, o) => s + o.total, 0);
+  const unpaidSum = allUnpaid.reduce((s, o) => s + dueOf(o), 0);
   const oldest = allUnpaid.reduce((d, o) => (o.date < d ? o.date : d), today());
   const flags = openFlags();
   const over30 = allUnpaid.filter((o) => Math.max(0, daysBetween(o.date, today())) > 30);
@@ -135,9 +175,9 @@ export function renderHome(root, params) {
       <div class="grid" style="align-content:start">
         <div class="card"><div class="card-h"><h3>Needs attention</h3></div><div class="card-b attn">
           ${flags.dups.length ? `<div class="attn-item" data-go="#/orders?period=all&status=flagged"><div class="ic flag">${icon("flag")}</div><div class="grow"><b>${flags.dups.length} possible double entr${flags.dups.length === 1 ? "y" : "ies"}</b><span class="muted small">Same DR number or same customer, date and amount</span></div>${icon("right")}</div>` : ""}
-          ${flags.ready.length ? `<div class="attn-item" data-go="#/orders?period=all&status=ready"><div class="ic ready">${icon("clock")}</div><div class="grow"><b>${flags.ready.length} ready to mark paid</b><span class="muted small">Payment details are in · ${esc(php0(flags.ready.reduce((s, o) => s + o.total, 0)))}${isAdmin() ? "" : " · an admin marks them paid"}</span></div>${icon("right")}</div>` : ""}
+          ${flags.ready.length ? `<div class="attn-item" data-go="#/orders?period=all&status=ready"><div class="ic ready">${icon("clock")}</div><div class="grow"><b>${flags.ready.length} ready to mark paid</b><span class="muted small">Payment details are in · ${esc(php0(flags.ready.reduce((s, o) => s + o.total, 0)))}${flags.short.length ? ` · <b style="color:var(--flag)">${flags.short.length} short</b>` : ""}${isAdmin() ? "" : " · an admin marks them paid"}</span></div>${icon("right")}</div>` : ""}
           ${flags.noProof.length ? `<div class="attn-item" data-go="#/orders?period=all&status=noproof"><div class="ic flag">₱</div><div class="grow"><b>${flags.noProof.length} paid without proof</b><span class="muted small">Marked paid but no check number or receipt</span></div>${icon("right")}</div>` : ""}
-          ${over30.length ? `<div class="attn-item" data-go="#/orders?period=all&status=unpaid"><div class="ic unpaid">${over30.length}</div><div class="grow"><b>Unpaid over 30 days</b><span class="muted small">${esc(php0(over30.reduce((s, o) => s + o.total, 0)))} outstanding</span></div>${icon("right")}</div>` : ""}
+          ${over30.length ? `<div class="attn-item" data-go="#/orders?period=all&status=unpaid"><div class="ic unpaid">${over30.length}</div><div class="grow"><b>Unpaid over 30 days</b><span class="muted small">${esc(php0(over30.reduce((s, o) => s + dueOf(o), 0)))} outstanding</span></div>${icon("right")}</div>` : ""}
           ${!flags.dups.length && !flags.noProof.length && !over30.length && !flags.ready.length ? `<div class="muted">All clear. No flags right now.</div>` : ""}
         </div></div>
         <div class="card"><div class="card-h"><h3>Recently paid</h3><span class="spacer"></span><a class="btn sm ghost" href="#/orders${qs({ period: "all", status: "paid" })}">See all</a></div><div class="list" data-recent></div></div>
@@ -257,10 +297,10 @@ export function renderOrders(root, params) {
     <div class="toolbar">
       <div class="chips">${[["all", "All"], ["unpaid", "Unpaid"], ["ready", "Ready to mark paid"], ["paid", "Paid"], ["cancelled", "Cancelled"], ["flagged", "Flagged"]].filter(([k]) => k !== "ready" || counts.ready).map(([k, l]) => `<a class="chip ${status === k || (k === "flagged" && status === "noproof") ? "on" : ""}" href="${link({ status: k === "all" ? "" : k })}">${k === "flagged" ? icon("flag") : ""}${l} <span class="count">${counts[k]}</span></a>`).join("")}</div>
       <span class="spacer"></span>
-      <a class="btn sm" href="#/reports${qs({ type: P.period === "week" ? "weekly" : "monthly", m: P.m, w: P.w })}">${icon("print")} Print</a>
+      ${isAdmin() ? `<a class="btn sm" href="#/reports${qs({ type: P.period === "week" ? "weekly" : "monthly", m: P.m, w: P.w })}">${icon("print")} Print</a>` : ""}
     </div>
     <div class="card">
-      <div class="so-sum">
+      ${isAdmin() ? `<div class="so-sum">
         <div class="so-total">
           <span class="lbl">Total sales</span>
           <b>${esc(php0(s.sales))}</b>
@@ -274,7 +314,7 @@ export function renderOrders(root, params) {
           </div>
         </div>
       </div>
-      ${cementStrip(s.bags)}
+      ${cementStrip(s.bags)}` : `<div class="card-b muted small">${s.count} sales order${s.count === 1 ? "" : "s"} here${state.dataWindow ? ` · showing everything unpaid plus the last ${state.dataWindow} days` : ""}</div>`}
       <div data-table>${orderTable(list.slice(0, LIMIT), { selectable: true, empty: status === "all" ? "Add the first sales order with the New sales order button." : "Try another filter." })}</div>
       ${list.length > LIMIT ? `<div class="card-b muted small">Showing the newest ${LIMIT} of ${list.length}. Narrow the period to see the rest.</div>` : ""}
     </div>
@@ -321,7 +361,8 @@ function matchesQuery(o, q) {
 // ================================================================== CUSTOMERS
 export function renderCustomers(root, params) {
   const q = (params.q || "").toUpperCase();
-  const sort = params.sort || "ytd";
+  const admin = isAdmin();
+  const sort = params.sort || (admin ? "ytd" : "name");
   const y = today().slice(0, 4), ytdEnd = today(), lyEnd = `${+y - 1}${today().slice(4)}`;
   const m = thisMonth();
   const rows = [...state.customers.values()].map((c) => {
@@ -333,7 +374,7 @@ export function renderCustomers(root, params) {
       c, count: os.length, last: os.reduce((d, o) => (o.date > d ? o.date : d), ""),
       month: sumIn(monthStart(m), monthEnd(m)), ytd: sumIn(`${y}-01-01`, ytdEnd), ly: sumIn(`${+y - 1}-01-01`, lyEnd),
       bags: bagsIn(`${y}-01-01`, ytdEnd), lyBags: bagsIn(`${+y - 1}-01-01`, lyEnd),
-      unpaid: os.filter((o) => o.status === "unpaid").reduce((s, o) => s + o.total, 0),
+      unpaid: os.reduce((s, o) => s + dueOf(o), 0),
     };
   }).filter((r) => !q || r.c.name.includes(q) || (r.c.area || "").toUpperCase().includes(q));
   const sorters = { ytd: (a, b) => b.ytd - a.ytd, name: (a, b) => (a.c.name > b.c.name ? 1 : -1), last: (a, b) => (b.last > a.last ? 1 : -1), unpaid: (a, b) => b.unpaid - a.unpaid, bags: (a, b) => b.bags - a.bags, month: (a, b) => b.month - a.month };
@@ -342,8 +383,10 @@ export function renderCustomers(root, params) {
   root.innerHTML = `
     <div class="toolbar"><input class="input" data-q placeholder="Search customers…" value="${esc(params.q || "")}" style="max-width:320px"><span class="spacer"></span><button class="btn" data-new>${icon("plus")} Add customer</button></div>
     <div class="card"><div class="table-wrap"><table class="t cust-table">
+      ${!admin ? `<thead><tr>${th("name", "Customer")}<th>Area</th>${th("last", "Last order")}${th("unpaid", "Unpaid balance", "num")}</tr></thead>
+      <tbody>${rows.map((r) => `<tr class="click" data-c="${esc(r.c.id)}"><td class="cust">${esc(r.c.name)}</td><td class="muted">${esc(r.c.area || "")}</td><td>${r.last ? esc(fmtDate(r.last)) : "—"}</td><td class="num">${r.unpaid ? `<span class="pill unpaid">${esc(php0(r.unpaid))}</span>` : "—"}</td></tr>`).join("")}</tbody>` : `
       <thead><tr>${th("name", "Customer")}<th>Area</th>${th("last", "Last order")}${th("month", "This month", "num")}${th("ytd", `${y} to date`, "num")}<th class="num">${+y - 1} same period</th><th class="num">Change</th>${th("bags", "Cement bags " + y, "num")}${th("unpaid", "Unpaid", "num")}</tr></thead>
-      <tbody>${rows.map((r) => { const d = pct(r.ytd, r.ly); return `<tr class="click" data-c="${esc(r.c.id)}"><td class="cust">${esc(r.c.name)}</td><td class="muted">${esc(r.c.area || "")}</td><td>${r.last ? esc(fmtDate(r.last)) : "—"}</td><td class="num">${r.month ? esc(php0(r.month)) : "—"}</td><td class="num" style="font-weight:700">${esc(php0(r.ytd))}</td><td class="num muted">${esc(php0(r.ly))}</td><td class="num">${d === null ? `<span class="delta up">new</span>` : `<span class="delta ${d > 0.005 ? "up" : d < -0.005 ? "down" : "flat"}">${d > 0 ? "▲" : d < 0 ? "▼" : ""} ${Math.abs(d * 100).toFixed(0)}%</span>`}</td><td class="num">${esc(fmtNum(r.bags))}</td><td class="num">${r.unpaid ? `<span class="pill unpaid">${esc(php0(r.unpaid))}</span>` : "—"}</td></tr>`; }).join("")}</tbody>
+      <tbody>${rows.map((r) => { const d = pct(r.ytd, r.ly); return `<tr class="click" data-c="${esc(r.c.id)}"><td class="cust">${esc(r.c.name)}</td><td class="muted">${esc(r.c.area || "")}</td><td>${r.last ? esc(fmtDate(r.last)) : "—"}</td><td class="num">${r.month ? esc(php0(r.month)) : "—"}</td><td class="num" style="font-weight:700">${esc(php0(r.ytd))}</td><td class="num muted">${esc(php0(r.ly))}</td><td class="num">${d === null ? `<span class="delta up">new</span>` : `<span class="delta ${d > 0.005 ? "up" : d < -0.005 ? "down" : "flat"}">${d > 0 ? "▲" : d < 0 ? "▼" : ""} ${Math.abs(d * 100).toFixed(0)}%</span>`}</td><td class="num">${esc(fmtNum(r.bags))}</td><td class="num">${r.unpaid ? `<span class="pill unpaid">${esc(php0(r.unpaid))}</span>` : "—"}</td></tr>`; }).join("")}</tbody>`}
     </table></div></div>`;
   $$("[data-c]", root).forEach((tr) => tr.addEventListener("click", () => go("#/customer/" + tr.dataset.c)));
   const qi = $("[data-q]", root);
@@ -400,7 +443,7 @@ export function renderCustomer(root, id, params) {
   const cy = tdy.slice(0, 4);
   const ytd = S(`${cy}-01-01`, tdy), lytd = S(`${+cy - 1}-01-01`, `${+cy - 1}${tdy.slice(4)}`);
   const unpaid = os.filter((o) => o.status === "unpaid");
-  const unpaidSum = unpaid.reduce((s, o) => s + o.total, 0);
+  const unpaidSum = unpaid.reduce((s, o) => s + dueOf(o), 0);
   const all = summarize(os);
   const first = os.reduce((d, o) => (!d || o.date < d ? o.date : d), "");
 
@@ -412,7 +455,10 @@ export function renderCustomer(root, id, params) {
       <a class="btn" href="#/reports${qs({ type: "statement", cust: id })}">${icon("print")} Statement</a>
       <button class="btn primary" data-newso>${icon("plus")} New SO</button>
     </div>
-    <div class="grid g4">
+    ${!isAdmin() ? `<div class="grid g2">
+      <div class="card kpi clickable" data-unpaid><div class="label"><span class="pill unpaid">UNPAID</span> balance</div><div class="value">${esc(php0(unpaidSum))}</div><div class="deltas"><span>${unpaid.length} SO${unpaid.length === 1 ? "" : "s"}${unpaid.length ? ` · oldest ${Math.max(0, daysBetween(unpaid.reduce((d, o) => (o.date < d ? o.date : d), tdy), tdy))} days` : ""}</span></div></div>
+      <div class="card kpi"><div class="label">Last order</div><div class="value" style="font-size:22px">${os.length ? esc(fmtDate(os.reduce((d, o) => (o.date > d ? o.date : d), ""))) : "—"}</div><div class="deltas"><span>${c.area ? esc(c.area) : ""}</span></div></div>
+    </div>` : `<div class="grid g4">
       <div class="card kpi"><div class="label">This month</div><div class="value">${esc(php0(cm.sales))}</div><div class="deltas">${deltaHtml(cm.sales, pm.sales, "vs last month (same days)")}</div></div>
       <div class="card kpi"><div class="label">${cy} to date</div><div class="value">${esc(php0(ytd.sales))}</div><div class="deltas">${deltaHtml(ytd.sales, lytd.sales, `vs ${+cy - 1} same period (${php0(lytd.sales)})`)}</div></div>
       <div class="card kpi"><div class="label">Cement bags ${cy} to date</div><div class="value">${esc(fmtNum(ytd.bagTotal))} <small>bags</small></div><div class="deltas">${deltaHtml(ytd.bagTotal, lytd.bagTotal, `vs ${+cy - 1} (${fmtNum(lytd.bagTotal)})`)}</div></div>
@@ -422,13 +468,14 @@ export function renderCustomer(root, id, params) {
       <div class="card"><div class="card-h"><h3>Monthly purchases</h3><span class="muted small">last 12 months vs the year before</span><span class="spacer"></span><div data-leg></div></div><div class="card-b"><div data-chart></div></div></div>
       <div class="card"><div class="card-h"><h3>Cement by type</h3><span class="muted small">bags</span></div><div class="table-wrap" data-brands></div></div>
     </div>
-    <div class="card"><div class="card-h"><h3>Top items (non-cement)</h3><span class="muted small">${esc(cy)} to date vs last year</span></div><div class="table-wrap" data-items></div></div>
+    <div class="card"><div class="card-h"><h3>Top items (non-cement)</h3><span class="muted small">${esc(cy)} to date vs last year</span></div><div class="table-wrap" data-items></div></div>`}
     <div class="card"><div class="card-h"><h3>Sales orders</h3><span class="spacer"></span><div class="seg" data-years>${[...new Set(os.map((o) => o.date.slice(0, 4)).concat([cy]))].sort().reverse().map((yy) => `<button class="${yy === y ? "on" : ""}" data-y="${yy}">${yy}</button>`).join("")}</div></div><div data-orders></div></div>`;
 
   $("[data-edit]", root).addEventListener("click", () => editCustomer(c));
   $("[data-newso]", root).addEventListener("click", () => openOrderEditor(null, { customerId: id }));
   $("[data-unpaid]", root).addEventListener("click", () => go("#/orders" + qs({ period: "all", status: "unpaid", cust: id })));
 
+  if (isAdmin()) {
   const months = Array.from({ length: 12 }, (_, i) => addMonths(m, i - 11));
   const salesOf = (ym) => S(monthStart(ym), monthEnd(ym)).sales;
   const s1 = { name: "This period", color: "var(--s1)", values: months.map(salesOf) };
@@ -446,6 +493,7 @@ export function renderCustomer(root, id, params) {
   const top = [...ti.entries()].sort((a, b) => b[1].amount - a[1].amount).slice(0, 12);
   $("[data-items]", root).innerHTML = top.length ? `<table class="t"><thead><tr><th>Item</th><th class="num">Qty ${cy}</th><th class="num">Qty ${+cy - 1} same period</th><th class="num">Amount ${cy}</th><th class="num">Last price</th><th>Last bought</th></tr></thead><tbody>${top.map(([k, r]) => `<tr><td><b>${esc(r.name)}</b></td><td class="num">${esc(fmtNum(r.qty))}${r.unit ? " " + esc(r.unit) : ""}</td><td class="num muted">${esc(fmtNum((li.get(k) || {}).qty || 0))}</td><td class="num">${esc(php0(r.amount))}</td><td class="num">${esc(php(r.price))}</td><td>${esc(fmtDate(r.last))}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">No other items bought this year.</div>`;
 
+  }
   const drawOrders = (yy) => {
     const list = os.filter((o) => o.date.startsWith(yy)).sort((a, b) => (b.date > a.date ? 1 : -1));
     const el = $("[data-orders]", root);
@@ -474,8 +522,8 @@ export function renderItems(root, params) {
     </div>
     <div class="muted small">Items are remembered automatically the first time they're used on a sales order. Merge spelling variants (like "RSB10" and "RSB 10MM") so their history adds up.</div>
     <div class="card"><div class="table-wrap"><table class="t">
-      <thead><tr>${isAdmin() ? '<th class="check"></th>' : ""}<th>Item</th><th>Type</th><th>Unit</th><th class="num">Times used</th><th class="num">Qty this year</th><th class="num">Last price</th><th>Last sold</th></tr></thead>
-      <tbody>${list.slice(0, 600).map(({ i, u }) => `<tr class="click" data-i="${esc(i.id)}">${isAdmin() ? `<td class="check"><input type="checkbox" data-sel="${esc(i.id)}"></td>` : ""}<td><b>${i.category === "cement" ? `<i class="dot" style="background:${brandColor(i.name)}"></i>` : ""}${esc(i.name)}</b>${i.hidden ? ' <span class="pill soft">hidden</span>' : ""}${i.aliases && i.aliases.length ? `<div class="muted small">aka ${esc(i.aliases.slice(0, 4).join(", "))}${i.aliases.length > 4 ? "…" : ""}</div>` : ""}</td><td>${i.category === "cement" ? '<span class="pill soft">Cement</span>' : '<span class="muted">Other</span>'}</td><td>${esc(i.unit || "")}</td><td class="num">${u.uses}</td><td class="num">${u.qtyYear ? esc(fmtNum(u.qtyYear)) : "—"}</td><td class="num">${u.lastPrice ? esc(php(u.lastPrice)) : "—"}</td><td>${u.last ? esc(fmtDate(u.last)) : "—"}</td></tr>`).join("")}</tbody>
+      <thead><tr>${isAdmin() ? '<th class="check"></th>' : ""}<th>Item</th><th>Type</th><th>Unit</th><th class="num">Times used</th>${isAdmin() ? '<th class="num">Qty this year</th>' : ""}<th class="num">Last price</th><th>Last sold</th></tr></thead>
+      <tbody>${list.slice(0, 600).map(({ i, u }) => `<tr class="click" data-i="${esc(i.id)}">${isAdmin() ? `<td class="check"><input type="checkbox" data-sel="${esc(i.id)}"></td>` : ""}<td><b>${i.category === "cement" ? `<i class="dot" style="background:${brandColor(i.name)}"></i>` : ""}${esc(i.name)}</b>${i.hidden ? ' <span class="pill soft">hidden</span>' : ""}${i.aliases && i.aliases.length ? `<div class="muted small">aka ${esc(i.aliases.slice(0, 4).join(", "))}${i.aliases.length > 4 ? "…" : ""}</div>` : ""}</td><td>${i.category === "cement" ? '<span class="pill soft">Cement</span>' : '<span class="muted">Other</span>'}</td><td>${esc(i.unit || "")}</td><td class="num">${u.uses}</td>${isAdmin() ? `<td class="num">${u.qtyYear ? esc(fmtNum(u.qtyYear)) : "—"}</td>` : ""}<td class="num">${u.lastPrice ? esc(php(u.lastPrice)) : "—"}</td><td>${u.last ? esc(fmtDate(u.last)) : "—"}</td></tr>`).join("")}</tbody>
     </table></div></div>
     <div class="bulkbar hidden" data-bulk></div>`;
   const qi = $("[data-q]", root);
