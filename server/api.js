@@ -202,6 +202,44 @@ export function hasPaymentDetails(o) {
 }
 const soLabel = (o) => `${o.customerName}${o.so ? " SO " + o.so : ""}${o.dr ? " DR " + o.dr : ""}`;
 
+// ---- short payments
+// A payment that doesn't cover the SO can't be marked paid unless an admin gives a reason.
+// "Balance to follow" keeps the SO unpaid: the payment moves to o.partials and the balance stays open.
+export const SHORT_REASONS = { ewt: "Withholding tax deducted", discount: "Discount given", returns: "Returned items deducted", other: "Other" };
+const SHORT_TOLERANCE = 1; // pesos, for rounding
+const MANAGER_DAYS = 120; // how far back a manager's SO list goes (unpaid SOs always included)
+export const partialSum = (o) => money((o.partials || []).reduce((s, p) => s + (Number(p.amount) || 0), 0));
+export const balanceOf = (o) => money(o.total - partialSum(o));
+const batchKey = (o) => (o.payment && o.payment.batch && Array.isArray(o.payment.batch.ids) && o.payment.batch.ids.length > 1 ? o.payment.batch.ids.join(",") : "");
+async function batchMembers(o) {
+  const key = batchKey(o);
+  const recs = await Promise.all(o.payment.batch.ids.map((id) => getOne("o/" + id)));
+  return recs.filter(Boolean).map((r) => r.data).filter((x) => x.status !== "cancelled" && batchKey(x) === key);
+}
+// Groups (one SO, or several SOs on one check) whose payment comes up short.
+async function shortfalls(orders) {
+  const seen = new Set(), out = [];
+  for (const o of orders) {
+    const p = o.payment || {};
+    const key = batchKey(o);
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (p.batch.checkAmount == null) continue;
+      const members = await batchMembers(o);
+      const total = money(members.reduce((s, x) => s + x.total, 0));
+      const received = money(p.batch.checkAmount + members.reduce((s, x) => s + partialSum(x), 0));
+      if (total - received > SHORT_TOLERANCE) out.push({ ids: members.map((x) => x.id), label: `${members.length} SOs on one payment (${[...new Set(members.map((x) => x.customerName))].join(", ")})`, total, received, short: money(total - received) });
+    } else {
+      if (p.amount == null) continue; // sheet rows carry no amount
+      const received = money(p.amount + partialSum(o));
+      if (o.total - received > SHORT_TOLERANCE) out.push({ ids: [o.id], label: soLabel(o), total: o.total, received, short: money(o.total - received) });
+    }
+  }
+  return out;
+}
+const peso = (n) => "₱" + Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
 function paymentFrom(body, me, total) {
   const p = body.payment || {};
   const method = ["check", "cash", "online"].includes(p.method) ? p.method : "check";
@@ -278,6 +316,12 @@ async function route(req, url) {
     const [orders, customers, items, s, sync] = await Promise.all([loadAll("o/"), loadAll("c/"), loadAll("i/"), settings(), getOne("sys/sheet-sync")]);
     const out = { me: publicUser(me), settings: s, orders, customers, items, sheetSync: sync ? sync.data : null, serverTime: nowIso() };
     if (me.role === "admin") out.users = (await loadAll("u/")).map(publicUser);
+    else {
+      // Managers get what they work with: everything unpaid plus recent SOs, not the full sales history.
+      const cutoff = new Date(Date.now() - MANAGER_DAYS * 864e5).toISOString().slice(0, 10);
+      out.orders = orders.filter((o) => o.status === "unpaid" || o.date >= cutoff);
+      out.dataWindow = MANAGER_DAYS;
+    }
     return out;
   }
 
@@ -364,12 +408,12 @@ async function route(req, url) {
           if (o.status === "paid" && me.role !== "admin") fail(403, `${soLabel(o)} is already paid. Only an admin can change its payment details.`);
           if (o.payment && (o.payment.checkNo || o.payment.reference || o.payment.details)) o.previousPayment = o.payment;
           const keep = o.payment && o.payment.paidAt ? { paidBy: o.payment.paidBy, paidByName: o.payment.paidByName, paidAt: o.payment.paidAt } : {};
-          o.payment = { ...paymentFrom(body, me, o.total), ...keep };
+          o.payment = { ...paymentFrom(body, me, balanceOf(o)), ...keep };
           if (ids.length > 1) {
             // one check covering several SOs: each SO records its own total,
             // the check's full amount is kept on the batch.
             const entered = o.payment.amount;
-            o.payment.amount = o.total;
+            o.payment.amount = balanceOf(o);
             o.payment.batch = { ids, count: ids.length, checkAmount: body.payment && body.payment.amount !== "" && body.payment.amount != null ? entered : null };
           }
           o.updatedAt = nowIso(); o.updatedBy = me.username; o.updatedByName = me.name;
@@ -380,11 +424,67 @@ async function route(req, url) {
       await log(me, "order.details", ids.join(","), `Payment details for ${results.length} SO${results.length > 1 ? "s" : ""} (${[...new Set(results.map((o) => o.customerName))].join(", ")}): ${pd.method === "check" ? `${pd.bank} ${pd.checkNo}` : `${pd.method} ${pd.reference}`}`);
       return { orders: results };
     }
+    // Balance to follow: record the payment as part payment and keep the SO unpaid.
+    // One check for several SOs is spread oldest first: SOs it fully covers are marked paid.
+    if (m === "POST" && parts[1] === "partial") {
+      requireAdmin(me);
+      const ids = Array.isArray(body.ids) ? body.ids.slice(0, 200) : [];
+      if (!ids.length) fail(400, "Pick at least one sales order.");
+      const seen = new Set(), results = [], notes = [];
+      for (const id of ids) {
+        const cur = await getOne("o/" + id);
+        if (!cur) fail(404, "That sales order no longer exists.");
+        const o = cur.data;
+        if (o.status !== "unpaid") fail(400, `${soLabel(o)} is not unpaid.`);
+        if (!hasPaymentDetails(o) || !o.payment || o.payment.amount == null) fail(400, `${soLabel(o)} has no payment amount to record.`);
+        const key = batchKey(o);
+        if (key) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const members = (await batchMembers(o)).filter((x) => x.status === "unpaid").sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+          const p = o.payment;
+          let left = money(p.batch.checkAmount == null ? members.reduce((s, x) => s + balanceOf(x), 0) : p.batch.checkAmount);
+          const split = { checkAmount: p.batch.checkAmount, count: p.batch.count };
+          for (const x of members) {
+            const bal = balanceOf(x), alloc = money(Math.min(bal, Math.max(0, left)));
+            left = money(left - alloc);
+            results.push(await updateOrder(x.id, (y) => {
+              const base = { ...y.payment, amount: alloc, split }; delete base.batch;
+              y.previousPayment = y.payment;
+              if (alloc > 0 && bal - alloc <= SHORT_TOLERANCE) {
+                y.payment = { ...base, paidBy: me.username, paidByName: me.name, paidAt: nowIso() };
+                y.status = "paid";
+              } else {
+                if (alloc > 0) y.partials = [...(y.partials || []), { ...base, recordedBy: me.username, recordedByName: me.name, recordedAt: nowIso() }];
+                y.payment = null;
+              }
+              y.updatedAt = nowIso(); y.updatedBy = me.username; y.updatedByName = me.name;
+              return y;
+            }));
+          }
+          notes.push(`${peso(p.batch.checkAmount || 0)} check spread over ${members.length} SOs`);
+        } else {
+          if (o.payment.amount + partialSum(o) >= o.total - SHORT_TOLERANCE) fail(400, `${soLabel(o)} is fully covered. Mark it paid instead.`);
+          results.push(await updateOrder(id, (y) => {
+            y.partials = [...(y.partials || []), { ...y.payment, recordedBy: me.username, recordedByName: me.name, recordedAt: nowIso() }];
+            y.previousPayment = y.payment;
+            y.payment = null;
+            y.updatedAt = nowIso(); y.updatedBy = me.username; y.updatedByName = me.name;
+            return y;
+          }));
+          notes.push(`${peso(o.payment.amount)} on ${soLabel(o)}, balance ${peso(balanceOf(results[results.length - 1]))}`);
+        }
+      }
+      await log(me, "order.partial", results.map((o) => o.id).join(","), `Part payment recorded, balance to follow: ${notes.join("; ")}`);
+      return { orders: results };
+    }
     if (m === "POST" && ["pay", "unpay", "cancel", "restore"].includes(parts[1])) {
       requireAdmin(me);
       const ids = Array.isArray(body.ids) ? body.ids.slice(0, 200) : [];
       if (!ids.length) fail(400, "Pick at least one sales order.");
       const action = parts[1];
+      const payList = [];
+      let shorts = [], shortInfo = null;
       if (action === "pay") {
         // Paid only when the payment details are already on the SO. Check all first, change none if one is missing.
         for (const id of ids) {
@@ -392,6 +492,18 @@ async function route(req, url) {
           if (!cur) fail(404, "That sales order no longer exists.");
           if (cur.data.status === "cancelled") fail(400, `${soLabel(cur.data)} is cancelled.`);
           if (!hasPaymentDetails(cur.data)) fail(400, `${soLabel(cur.data)} has no payment details yet. Add the check number, receipt or reference first.`);
+          payList.push(cur.data);
+        }
+        shorts = await shortfalls(payList);
+        if (shorts.length) {
+          const reason = body.short && body.short.reason;
+          const note = String((body.short && body.short.note) || "").trim().slice(0, 300);
+          if (!SHORT_REASONS[reason] || (reason === "other" && !note)) {
+            const e = new HttpError(409, `${shorts[0].label} is short ${peso(shorts[0].short)}: ${peso(shorts[0].received)} received for ${peso(shorts[0].total)}. Give a reason to mark it paid anyway, or keep it unpaid with the balance to follow.`);
+            e.extra = { shortfalls: shorts };
+            throw e;
+          }
+          shortInfo = { reason, reasonText: SHORT_REASONS[reason], note, by: me.username, name: me.name, at: nowIso() };
         }
       }
       const results = [];
@@ -401,11 +513,14 @@ async function route(req, url) {
             if (o.status === "cancelled") fail(400, `${soLabel(o)} is cancelled.`);
             if (!hasPaymentDetails(o)) fail(400, `${soLabel(o)} has no payment details yet.`);
             o.payment = { ...o.payment, paidBy: me.username, paidByName: me.name, paidAt: nowIso() };
+            delete o.payment.short;
+            const g = shorts.find((x) => x.ids.includes(o.id));
+            if (g && shortInfo) o.payment.short = { ...shortInfo, amount: g.short, received: g.received, total: g.total, count: g.ids.length };
             o.status = "paid";
           } else if (action === "unpay") {
             // keep the details so they can be fixed and the SO marked paid again
             o.status = "unpaid";
-            if (o.payment) { o.previousPayment = { ...o.payment }; delete o.payment.paidBy; delete o.payment.paidByName; delete o.payment.paidAt; }
+            if (o.payment) { o.previousPayment = { ...o.payment }; delete o.payment.paidBy; delete o.payment.paidByName; delete o.payment.paidAt; delete o.payment.short; }
           } else if (action === "cancel") {
             o.statusBeforeCancel = o.status;
             o.cancelledBy = me.username; o.cancelledAt = nowIso();
@@ -424,7 +539,7 @@ async function route(req, url) {
       const total = results.reduce((s, o) => s + o.total, 0);
       const label = { pay: "Marked paid", unpay: "Marked unpaid", cancel: "Cancelled", restore: "Restored" }[action];
       const pay = action === "pay" ? results[0].payment : null;
-      await log(me, "order." + action, ids.join(","), `${label} ${results.length} SO${results.length > 1 ? "s" : ""} (${[...new Set(results.map((o) => o.customerName))].join(", ")}) ₱${total.toLocaleString("en-PH")}${pay ? ` · ${pay.method === "check" ? `${pay.bank} ${pay.checkNo}` : pay.method ? `${pay.method} ${pay.reference}` : pay.details || ""}` : ""}`);
+      await log(me, "order." + action, ids.join(","), `${label} ${results.length} SO${results.length > 1 ? "s" : ""} (${[...new Set(results.map((o) => o.customerName))].join(", ")}) ₱${total.toLocaleString("en-PH")}${pay ? ` · ${pay.method === "check" ? `${pay.bank} ${pay.checkNo}` : pay.method ? `${pay.method} ${pay.reference}` : pay.details || ""}` : ""}${shortInfo ? ` · paid short ${shorts.map((g) => peso(g.short)).join(" + ")} (${shortInfo.reasonText}${shortInfo.note ? ": " + shortInfo.note : ""})` : ""}`);
       return { orders: results };
     }
   }

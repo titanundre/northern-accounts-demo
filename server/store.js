@@ -1,6 +1,6 @@
 // Demo storage: the same small surface as the real Netlify Blobs store, kept in this
 // browser's localStorage. Every record is its own key ("o/<id>", "c/<id>", "u/<name>"…).
-const KEY = "northern-demo-db-v1";
+const KEY = "northern-demo-db-v2";
 let db = {};
 try { db = JSON.parse(localStorage.getItem(KEY) || "{}"); } catch { db = {}; }
 const etags = {};
