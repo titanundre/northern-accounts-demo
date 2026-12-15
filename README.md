@@ -16,7 +16,7 @@ Sign in with either demo account:
 | Username  | Password   | Can do |
 |-----------|------------|--------|
 | `admin`   | `demo1234` | everything, including marking sales orders paid |
-| `manager` | `demo1234` | enter and edit sales orders and payment details; can't mark paid |
+| `manager` | `demo1234` | enter and edit sales orders and payment details; can't mark paid or see sales totals |
 
 ## What's in it
 
@@ -26,6 +26,12 @@ Sign in with either demo account:
   totals per type. Paid rows are blue.
 - **Payments**: anyone can add the payment details (check number, cash receipt or transfer
   reference). Only an admin can mark an order paid, and only once those details are in.
+- **Short payments**: if the check or receipt doesn't cover the SO, it can't simply be marked paid. An
+  admin either keeps it unpaid with the balance to follow (the payment is recorded as a part payment),
+  or marks it paid anyway with a reason such as withholding tax or a discount.
+- **Manager view**: the manager sees what needs doing (SOs to enter, payment details missing, flags)
+  and each customer's unpaid balance, but not sales totals, trends or rankings. Sign in as `manager`
+  to compare.
 - **Double-entry flags**: the same SO number twice, or the same customer and amount on the
   same day or delivery receipt. Several SOs on one delivery receipt is fine. An admin can
   approve a flag.
